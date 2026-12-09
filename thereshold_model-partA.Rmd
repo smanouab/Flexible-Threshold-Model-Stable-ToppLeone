@@ -1,0 +1,811 @@
+---
+title: "A Flexible Threshold Spliced Model with Stable and Topp--Leone Exponential Components"
+subtitle: "Reproducible code: estimation, simulation, application and model comparison"
+author: "S. M. Manou-Abi, M. N. Atchadé, M.-J. S. Adechi, M.-H. Depret"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    theme: readable
+---
+
+```{r setup, include=FALSE}
+## Presentation document: code is shown but NOT executed by default,
+## because the empirical application relies on data that are loaded locally.
+## Set eval=TRUE (globally or per chunk) to run.
+knitr::opts_chunk$set(echo = TRUE, eval = FALSE, message = FALSE, warning = FALSE)
+```
+
+# Overview
+
+This document gathers all the code used in the paper, in the order in which it
+must be sourced:
+
+1. **Core estimation** (`Estimation.R`) --- densities, profiled splice
+   probability, the alternating maximum likelihood algorithm and its multi-start.
+2. **Initialization helpers** (`helpers.R`) --- quantile/superquantile and lower
+   conditional moment estimators used to build starting values, plus the CDF and
+   the exact sampler of the spliced model.
+3. **Simulation study** (`Simulations.R`) --- data generation and the Monte Carlo
+   study of the maximum likelihood estimator (Table 6).
+4. **Application and goodness of fit** (`data_estimation.R`) --- fit on the real
+   data, information criteria, Kolmogorov--Smirnov / Anderson--Darling calibration,
+   diagnostic plots and bootstrap standard errors.
+5. **Comparison with a generalized Pareto tail** (`stable_VS_GDP.R`) --- Section 5.3.
+
+**Dependencies.**
+
+```{r deps}
+# install.packages(c("FMStable","statmod","tidyverse","survival","goftest"))
+library(FMStable)
+library(statmod)
+library(parallel)
+```
+
+**Parallelism note.** `EmAlgo_global()` uses `mclapply` (fork-based), which runs
+in parallel on Linux/macOS. On **Windows**, call it with `mc.cores = 1` (it then
+falls back to `lapply`) and parallelize the *outer* loop with a PSOCK cluster
+(`makeCluster` + `parLapply`) if needed.
+
+---
+
+# Core estimation (`Estimation.R`)
+
+Densities and distribution functions of the two components, the profiled splice
+probability $p(\eta)$, the continuity threshold, and the alternating maximum
+likelihood algorithm with its multi-start.
+
+```{r core}
+## ---- Densities, CDFs and profiled p -------------------------------------
+# Body: Topp-Leone exponential, parameters (m, theta)
+fB <- function(x, m, theta) m * theta * exp(-theta*x) * (1 - exp(-theta*x))^(m-1)
+FB <- function(x, m, theta) (1 - exp(-theta*x))^m
+qB <- function(u, m, theta) -(1/theta) * log(1 - u^(1/m))
+
+# Tail: stable law (Nolan S0 parameterization), parameters (alpha, gamma, zeta), beta = 1
+fT <- function(x, alpha, gam, zeta)
+  FMStable::dEstable(x, setParam(alpha=alpha, location=zeta, logscale=log(gam), pm=0))
+FT <- function(x, alpha, gam, zeta)
+  FMStable::pEstable(x, setParam(alpha=alpha, location=zeta, logscale=log(gam), pm=0))
+
+log_sigmoid <- function(z) ifelse(z >= 0, -log1p(exp(-z)), z - log1p(exp(z)))
+
+# Profiled splice probability from the continuity constraint: returns log(p), log(1-p)
+log_profile_p <- function(u, m, theta, alpha, gam, zeta) {
+  u<-unname(u); m<-unname(m); theta<-unname(theta)
+  alpha<-unname(alpha); gam<-unname(gam); zeta<-unname(zeta)
+  fB_val <- fB(u, m, theta); FB_val <- FB(u, m, theta)
+  fT_val <- fT(u, alpha, gam, zeta); FT_val <- FT(u, alpha, gam, zeta)
+  log_hB <- log(fB_val) - log(pmax(FB_val, 1e-300))
+  log_hT <- log(fT_val) - log(pmax(1 - FT_val, 1e-300))
+  if(!is.finite(log_hB) || !is.finite(log_hT)) return(c(log_p=NA_real_, log_1mp=NA_real_))
+  d <- log_hB - log_hT
+  c(log_p = log_sigmoid(-d), log_1mp = log_sigmoid(d))
+}
+
+hB_fn <- function(u,m,theta) fB(u,m,theta)/pmax(FB(u,m,theta),1e-300)
+hT_fn <- function(u,alpha,gam,zeta) fT(u,alpha,gam,zeta)/pmax(1-FT(u,alpha,gam,zeta),1e-300)
+
+# Continuity threshold u* for a prescribed body mass p (used by the simulator and
+# to recover the true u* in the Monte Carlo study)
+find_ustar_local <- function(p, m, theta, alpha, gam, zeta) {
+  g <- function(u) {
+    hb <- tryCatch(hB_fn(u,m,theta), error=function(e) NA_real_)
+    ht <- tryCatch(hT_fn(u,alpha,gam,zeta), error=function(e) NA_real_)
+    if(!is.finite(hb) || !is.finite(ht)) return(NA_real_)
+    p*hb - (1-p)*ht
+  }
+  mode_B <- if(m > 1) log(m)/theta else 0
+  upper_u <- max(1e7, mode_B*20, zeta)
+  tryCatch(uniroot(g, lower=0.01, upper=upper_u, tol=1e-10)$root, error=function(e) NA_real_)
+}
+
+# "True" spliced log-likelihood with empirical p; used only to rank the coarse
+# initialization candidates in run_multi_init().
+loglik_spliced_true <- function(pars, x) {
+  n <- length(x)
+  u_<-pars[1]; m_<-pars[2]; th_<-pars[3]; al_<-pars[4]; ga_<-pars[5]; ze_<-pars[6]
+  if(u_<=0||m_<=0||th_<=0||al_<=1||al_>=2||ga_<=0) return(-Inf)
+  p_ <- mean(x<=u_); if(is.na(p_)||p_<=0||p_>=1) return(-Inf)
+  FB_u<-max(FB(u_,m_,th_),1e-300); ST_u<-max(1-FT(u_,al_,ga_,ze_),1e-300)
+  f_x<-numeric(n); idx1<-which(x<=u_); idx2<-which(x>u_)
+  if(length(idx1)>0) f_x[idx1]<-p_*fB(x[idx1],m_,th_)/FB_u
+  if(length(idx2)>0) f_x[idx2]<-(1-p_)*fT(x[idx2],al_,ga_,ze_)/ST_u
+  ll <- sum(log(pmax(f_x,1e-300))); if(!is.finite(ll)) -Inf else ll
+}
+
+run_multi_init <- function(x, verbose) {
+  p_grids <- seq(0.1, 0.9, 0.2)
+  init_log_lik <- numeric(length(p_grids)); init_pars <- vector("list", length(p_grids))
+  for(i in seq_along(p_grids)) {
+    init <- Em_init(x, p_init=p_grids[i], verbose=verbose)
+    ustar <- as.numeric(quantile(x, init[1]))
+    init_pars[[i]] <- c(ustar, init[2:6])
+    init_log_lik[i] <- loglik_spliced_true(init_pars[[i]], x)
+  }
+  init_pars[[which.max(init_log_lik)]]
+}
+
+## ---- Alternating maximum likelihood algorithm (two CM-steps) -------------
+EmAlgo <- function(x, max_iter=150, tol=1e-6, eta0=NULL, verbose=FALSE) {
+  n <- length(x)
+
+  CL_at <- function(eta) {
+    u_<-eta[1]; m_<-eta[2]; th_<-eta[3]; al_<-eta[4]; ga_<-eta[5]; ze_<-eta[6]
+    if(u_<=0||m_<=0||th_<=0||al_<=1||al_>=2||ga_<=0) return(-Inf)
+    lp <- log_profile_p(u_,m_,th_,al_,ga_,ze_)
+    if(any(!is.finite(lp))) return(-Inf)
+    idxB <- x<u_; nB <- sum(idxB); nT <- n-nB
+    if(nB<5 || nT<5) return(-Inf)
+    FB_u<-max(FB(u_,m_,th_),1e-300); ST_u<-max(1-FT(u_,al_,ga_,ze_),1e-300)
+    as.numeric(nB*lp["log_p"] + sum(log(pmax(fB(x[idxB],m_,th_),1e-300))) - nB*log(FB_u) +
+                 nT*lp["log_1mp"] + sum(log(pmax(fT(x[!idxB],al_,ga_,ze_),1e-300))) - nT*log(ST_u))
+  }
+
+  negQ_join1 <- function(pars, x_body, x_tail) {
+    u_<-pars[1]; m_<-pars[2]; th_<-pars[3]; al_<-pars[4]; ga_<-pars[5]; ze_<-pars[6]
+    if(u_<=0||m_<=0||th_<=0||al_<=1||al_>=2||ga_<=0) return(1e10)
+    lp <- log_profile_p(u_,m_,th_,al_,ga_,ze_)
+    if(any(!is.finite(lp))) return(1e10)
+    n1<-length(x_body); n2<-length(x_tail)
+    FB_u<-max(FB(u_,m_,th_),1e-300); ST_u<-max(1-FT(u_,al_,ga_,ze_),1e-300)
+    Q1 <- n1*lp["log_p"]   + sum(log(pmax(fB(x_body,m_,th_),1e-300))) - n1*log(FB_u)
+    Q2 <- n2*lp["log_1mp"] + sum(log(pmax(fT(x_tail,al_,ga_,ze_),1e-300))) - n2*log(ST_u)
+    val <- as.numeric(Q1+Q2); if(!is.finite(val)) 1e10 else -val
+  }
+
+  CM_step2 <- function(m_,th_,al_,ga_,ze_, u_lo,u_hi) {
+    obj <- function(u) -CL_at(c(u,m_,th_,al_,ga_,ze_))
+    res <- tryCatch(optimize(obj, interval=c(u_lo,u_hi), tol=1e-10), error=function(e) NULL)
+    if(is.null(res)) return(NULL)
+    list(u=res$minimum, CL=-res$objective)
+  }
+
+  best_init <- if (is.null(eta0)) run_multi_init(x, verbose) else eta0
+  eta <- c(as.numeric(best_init[1]), as.numeric(best_init[2:6]))
+  u_lo <- as.numeric(quantile(x,0.05)); u_hi <- as.numeric(quantile(x,0.95))
+  lower_b <- c(u_lo, 1e-4,1e-8,1.001,1e-3,0); upper_b <- c(u_hi, 50,50,1.999,1e9,1e9)
+
+  CL_history <- numeric(max_iter); converged <- FALSE
+  CL_prev <- CL_at(eta)
+
+  for(iter in 1:max_iter) {
+    u_cur <- eta[1]
+    x_body <- x[x < u_cur]; x_tail <- x[x >= u_cur]
+    if(length(x_body)<5 || length(x_tail)<5) {
+      warning(sprintf("Iteration %d: degenerate partition (n_body=%d, n_tail=%d).",
+                      iter, length(x_body), length(x_tail)))
+      break
+    }
+    I_lo <- max(u_lo, max(x_body)); I_hi <- min(u_hi, min(x_tail))
+    lower1 <- c(I_lo, lower_b[2:6]); upper1 <- c(I_hi, upper_b[2:6])
+    eta_start <- pmin(pmax(eta, lower1), upper1)
+    opt1 <- tryCatch(
+      nlminb(eta_start, negQ_join1, x_body=x_body, x_tail=x_tail,
+             lower=lower1, upper=upper1, control=list(iter.max=1000, rel.tol=1e-10)),
+      error=function(e) list(par=eta_start))
+    eta_step1 <- opt1$par
+    step2 <- CM_step2(eta_step1[2],eta_step1[3],eta_step1[4],eta_step1[5],eta_step1[6], u_lo,u_hi)
+    if(is.null(step2)) { warning(sprintf("Iteration %d: invalid CM-step 2.",iter)); break }
+    eta_new <- c(step2$u, eta_step1[2:6]); CL_new <- step2$CL
+    CL_history[iter] <- CL_new
+    if(verbose) cat(sprintf("Iter %3d | I=(%.2f,%.2f] | u*=%9.3f | CL=%12.4f | dCL=%.4e\n",
+                            iter, I_lo, I_hi, eta_new[1], CL_new, CL_new-CL_prev))
+    if(abs(CL_new - CL_prev) < tol) { converged <- TRUE; eta <- eta_new; CL_prev <- CL_new; break }
+    eta <- eta_new; CL_prev <- CL_new
+    if(iter == max_iter) warning("max_iter reached without convergence.")
+  }
+
+  names(eta) <- c("ustar","m","theta","alpha","gamma","zeta")
+  list(estimates = eta,
+       p         = mean(x < eta["ustar"]),                       # empirical proportion
+       p_prof    = unname(exp(log_profile_p(eta["ustar"], eta["m"], eta["theta"],
+                                            eta["alpha"], eta["gamma"], eta["zeta"])["log_p"])),
+       CL_final  = CL_prev, n_iter = iter,
+       CL_history = CL_history[1:iter], converged = converged)
+}
+
+## ---- Multi-start of the full algorithm (keeps the largest FINAL loglik) --
+EmAlgo_global <- function(x, p_grid=seq(0.1,0.9,0.05), mc.cores=1, verbose=FALSE){
+  one <- function(pin){
+    init <- tryCatch(Em_init(x, p_init=pin), error=function(e) NULL)
+    if(is.null(init)) return(NULL)
+    eta0 <- c(as.numeric(quantile(x, init[1])), as.numeric(init[2:6]))
+    tryCatch(EmAlgo(x, eta0=eta0), error=function(e) NULL)
+  }
+  fits <- if(mc.cores>1) mclapply(p_grid, one, mc.cores=mc.cores) else lapply(p_grid, one)
+  cl <- sapply(fits, function(f) if(is.null(f)) -Inf else f$CL_final)
+  best <- fits[[which.max(cl)]]
+  best
+}
+```
+
+---
+
+# Initialization helpers (`helpers.R`)
+
+Spliced CDF and exact sampler, the quantile--superquantile estimator of the tail
+parameters, the lower conditional moment estimator of the body parameters, and the
+combined initializer `Em_init()`.
+
+```{r helpers}
+## ---- Spliced CDF and exact sampler --------------------------------------
+ptlestable <- function(x,ustar,p,m,theta,alpha,gamma,zeta,
+                       lower.tail = TRUE, log.p = FALSE){
+  FBf <- function(u, m, theta) (1 - exp(-theta*u))^m
+  FTf <- function(u, alpha, gam, zeta)
+    FMStable::pEstable(u, setParam(alpha=alpha, location=zeta, logscale=log(gam), pm=0))
+  FB_u <- pmax(FBf(ustar, m, theta), 1e-300)
+  ST_u <- pmax(1 - FTf(ustar, alpha, gamma, zeta), 1e-300)
+  x    <- as.numeric(x); cdf <- numeric(length(x))
+  idx1 <- which(x <= ustar); idx2 <- which(x >  ustar)
+  if (length(idx1) > 0) cdf[idx1] <- p * FBf(x[idx1], m, theta) / FB_u
+  if (length(idx2) > 0) {
+    FT_x <- FTf(x[idx2], alpha, gamma, zeta); FT_u <- 1 - ST_u
+    cdf[idx2] <- p + (1 - p) * (FT_x - FT_u) / ST_u
+  }
+  if (!lower.tail) cdf <- 1 - cdf
+  if (log.p)       cdf <- log(cdf)
+  cdf
+}
+
+rtlestable <- function(n, params) {
+  ustar <- params["ustar"]; p <- params["p"]; m <- params["m"]; theta <- params["theta"]
+  al <- params["alpha"]; ga <- params["gamma"]; ze <- params["zeta"]
+  FB_u <- (1 - exp(-theta*ustar))^m
+  FT_u <- FMStable::pEstable(ustar, setParam(alpha=al, location=ze, logscale=log(ga), pm=0))
+  U <- runif(n); X <- numeric(n); body <- U <= p
+  X[body] <- -(1/theta) * log(1 - (U[body]/p * FB_u)^(1/m))
+  if (any(!body)) {
+    v <- FT_u + (U[!body] - p)/(1 - p) * (1 - FT_u)
+    X[!body] <- FMStable::qEstable(v, setParam(alpha=al, location=ze, logscale=log(ga), pm=0))
+  }
+  as.numeric(X)
+}
+
+## ---- g_{-1} oscillatory integral (vectorized, Gauss-Laguerre) ------------
+g_minus_1_batch <- function(zs, alpha, beta, n=400) {
+  gl <- statmod::gauss.quad(n, kind = "laguerre", alpha = 0)
+  t <- gl$nodes; w <- gl$weights
+  r <- t^(1/alpha); dr_dt <- (1/alpha) * t^(1/alpha - 1)
+  tan_term <- tan(pi*alpha/2) * beta * r^alpha
+  wbase <- w * (r^(-2) * dr_dt)
+  M <- outer(zs, r) - matrix(tan_term, nrow=length(zs), ncol=n, byrow=TRUE)
+  as.numeric((cos(M) - 1) %*% wbase)
+}
+g_minus_1 <- function(x, alpha, beta) g_minus_1_batch(x, alpha, beta)
+
+superquantile_emp <- function(x, p){ q <- quantile(x, probs = p); mean(x[x > q]) }
+
+## ---- Quantile-superquantile estimator of (alpha, gamma, zeta) ------------
+quantile_superquantile_estim <- function(Qs, SQs, verbose=FALSE) {
+  objective_function <- function(params, Qs, SQs){
+    al <- params[1]; ga <- params[2]; ze <- params[3]
+    if(al <= 0 || ga <= 0) return(1e10)
+    if(abs(al - 1) < 1e-2) return(1e10)
+    if(abs(1/al - round(1/al)) < 1e-2) return(1e10)
+    P_T_Q <- suppressWarnings(
+      pEstable(Qs, setParam(alpha=al, location=ze, logscale=log(ga), pm=0), lower.tail=FALSE))
+    z <- (Qs - ze + ga*tan(pi*al/2))/ga
+    g1 <- g_minus_1_batch(z, alpha=al, beta=0.999)
+    H_val <- (ze - ga*tan(pi*al/2) - Qs)/(2*P_T_Q) + (ga/(pi*P_T_Q)) * (gamma(1-1/al) - g1)
+    err <- sum((SQs - Qs - H_val)^2)
+    if (!is.finite(err)) return(1e10)
+    err
+  }
+  init_params <- c(al=1.5, ga=diff(range(Qs))/4, ze=median(Qs))
+  res <- optim(par=init_params, fn=objective_function, Qs=Qs, SQs=SQs,
+               method="L-BFGS-B", lower=c(1.01,0.01,0), upper=c(1.999,Inf,Inf),
+               control=list(maxit=500, factr=1e7, pgtol=1e-8))
+  if(verbose){
+    if(res$convergence==0) cat("Convergence reached (initialization)\n")
+    else warning("Convergence not reached (initialization)\n")
+  }
+  res$par
+}
+
+## ---- Lower conditional moment estimator of (m, theta) --------------------
+incomplete_moment_estim <- function(x_body, q_values = c(0.5, 1, 1.5, 2),
+                                    prob_body, init_pars = NULL, verbose = FALSE) {
+  IM_q_numint <- function(Qp, m, theta, q) {
+    if(Qp <= 0 || !is.finite(Qp)) return(NA_real_)
+    integrand <- function(x){ vals <- x^q * fB(x, m, theta); vals[!is.finite(vals)] <- 0; vals }
+    lower_lim <- if(m < 1) 1e-10 else 0
+    tryCatch({
+      num   <- integrate(integrand, lower=lower_lim, upper=Qp, subdivisions=500, rel.tol=1e-6)$value
+      denom <- FB(Qp, m, theta)
+      if(!is.finite(num) || denom < 1e-300) NA_real_ else num/denom
+    }, error=function(e) NA_real_)
+  }
+  Q_body_emp <- as.numeric(quantile(x_body, probs=prob_body))
+  Imq_emp <- unlist(lapply(q_values, function(q)
+    sapply(Q_body_emp, function(Q) mean(x_body[x_body <= Q]^q))))
+  expected <- length(q_values) * length(Q_body_emp)
+  stopifnot(length(Imq_emp) == expected)
+  objective <- function(pars) {
+    m_ <- pars[1]; theta_ <- pars[2]
+    if(m_ <= 0 || theta_ <= 0) return(1e10)
+    err <- 0; idx <- 1
+    for(q in q_values) for(Q in Q_body_emp) {
+      th_val  <- IM_q_numint(Q, m_, theta_, q); emp_val <- Imq_emp[idx]
+      if(!is.na(th_val) && is.finite(th_val) && is.finite(emp_val) && abs(emp_val) > 1e-300)
+        err <- err + ((emp_val - th_val) / emp_val)^2
+      idx <- idx + 1
+    }
+    if(!is.finite(err)) 1e10 else err
+  }
+  if(is.null(init_pars)) init_pars <- c(2, 1.5)
+  if(verbose) cat(sprintf("Init IM-matching: m=%.3f, theta=%.6f\n", init_pars[1], init_pars[2]))
+  opt <- tryCatch(
+    optim(init_pars, objective, method="L-BFGS-B", lower=c(0.01, 1e-7), upper=c(Inf, Inf),
+          control=list(maxit=2000, factr=1e5, pgtol=1e-9)),
+    error=function(e) list(par=init_pars, value=Inf))
+  names(opt$par) <- c("m","theta")
+  opt$par
+}
+
+init_body <- function(x, p_init) {
+  x_body <- sort(x[x <= quantile(x, p_init)])
+  incomplete_moment_estim(                       # (corrected: no trailing comma)
+    x_body    = x_body,
+    q_values  = c(0.5, 1, 1.5, 2),
+    prob_body = seq(0.1, 0.9, by=0.1))
+}
+
+## ---- Combined initializer -----------------------------------------------
+Em_init <- function(x, p_init = 0.5, verbose=FALSE){
+  p <- c(p = p_init)
+  prob_levels <- p_init + (1 - p_init) * seq(0.1, 0.9, by = 0.01)   # p_level > p_init
+  Q_hat  <- sapply(prob_levels, function(pp) quantile(x, pp))
+  SQ_hat <- sapply(prob_levels, function(pp) superquantile_emp(x, pp))
+  theta_T <- quantile_superquantile_estim(Q_hat, SQ_hat, verbose = verbose)
+  theta_B <- init_body(x, p_init)
+  if(verbose) cat("Initial parameter estimates:", c(p, theta_B, theta_T), "\n")
+  c(p, theta_B, theta_T)
+}
+```
+
+---
+
+# Simulation study (`Simulations.R`)
+
+Data generation under the continuity constraint and the Monte Carlo study of the
+maximum likelihood estimator (Table 6). The estimator is the fine-grid multi-start
+selecting the largest **final** log-likelihood.
+
+```{r simulation}
+simulate_spliced <- function(n, params) {
+  p=params["p"]; m=params["m"]; theta=params["theta"]
+  al=params["alpha"]; ga=params["gamma"]; ze=params["zeta"]
+  g <- function(u){
+    hB_ <- fB(u,m,theta)/FB(u,m,theta); hT_ <- fT(u,al,ga,ze)/(1-FT(u,al,ga,ze))
+    hB_safe <- ifelse(is.nan(hB_),0,hB_); p*hB_safe - (1-p)*hT_
+  }
+  mode_B <- if(m > 1) log(m)/theta else 1/theta
+  upper_u <- max(50, mode_B * 20, ze)
+  uc <- uniroot(g, lower=0.01, upper=upper_u, tol=1e-10)$root
+  U0 <- runif(n); U1 <- runif(n); X <- numeric(n)
+  for(i in 1:n) {
+    if(U0[i] <= p) X[i] <- qB(U1[i]*FB(uc,m,theta), m, theta)
+    else {
+      v <- FT(uc,al,ga,ze) + U1[i]*(1-FT(uc,al,ga,ze))
+      X[i] <- qEstable(v, setParam(al,location=ze,logscale=log(ga),pm=0))
+    }
+  }
+  X
+}
+
+simulation <- function(n, pars, replications=50, master_seed=2024, verbose_progress=TRUE) {
+  set.seed(master_seed)
+  seed_vector <- sample.int(1e6, replications)      # one distinct seed per replication
+  results <- matrix(NA, nrow=replications, ncol=7)
+  colnames(results) <- c("ustar","p","m","theta","alpha","gamma","zeta")
+  n_converged <- 0
+  for(i in 1:replications) {
+    set.seed(seed_vector[i])
+    sample_i <- simulate_spliced(n, pars)
+    est <- tryCatch(EmAlgo_global(sample_i, p_grid=seq(0.1,0.9,0.05), mc.cores=1),
+                    error=function(e) NULL)
+    if(!is.null(est)) {
+      results[i,] <- c(est$estimates['ustar'], est$p,
+                       est$estimates[c("m","theta","alpha","gamma","zeta")])
+      if(est$converged) n_converged <- n_converged + 1
+    }
+    if(verbose_progress) cat(sprintf("Replication %d/%d (seed %d) done.\n",
+                                     i, replications, seed_vector[i]))
+  }
+  p0<-pars["p"]; m0<-pars["m"]; theta0<-pars["theta"]
+  al0<-pars["alpha"]; ga0<-pars["gamma"]; ze0<-pars["zeta"]
+  u0 <- find_ustar_local(p0,m0,theta0,al0,ga0,ze0)
+  true_params <- c(ustar=unname(u0), p=unname(p0), m=unname(m0), theta=unname(theta0),
+                   alpha=unname(al0), gamma=unname(ga0), zeta=unname(ze0))
+  true_matrix <- matrix(true_params, nrow=replications, ncol=7, byrow=TRUE)
+  mean_estimates <- colMeans(results, na.rm=TRUE)
+  biases <- mean_estimates - true_params
+  mse    <- colMeans((results - true_matrix)^2, na.rm=TRUE)
+  rmse   <- sqrt(mse)
+  stdev  <- sqrt(apply(results, 2, var, na.rm=TRUE))
+  cat(sprintf("\nConvergence rate: %d/%d (%.0f%%)\n",
+              n_converged, replications, 100*n_converged/replications))
+  list(table = data.frame(True=true_params, Mean_Estimate=mean_estimates,
+                          Bias=biases, RMSE=rmse, MSE=mse, stdev=stdev),
+       raw_results = results, seed_vector = seed_vector,
+       master_seed = master_seed, n_converged = n_converged)
+}
+```
+
+Reproducing Table 6 (two configurations: well-separated, then overlapping):
+
+```{r simulation-run}
+pars_1 <- c(p=0.3, m=10,  theta=4,   alpha=1.5, gamma=1,  zeta=100)   # well separated
+pars_3 <- c(p=0.9, m=2,   theta=0.2, alpha=1.5, gamma=10, zeta=30)    # overlapping
+
+for (cfg in list(pars_1, pars_3)) {
+  for (n in c(250, 1000)) {
+    res <- simulation(n, pars=cfg, replications=50)
+    cat("\nParameters:"); print(cfg); cat(sprintf("\n n = %d \n", n))
+    print(res$table)
+  }
+}
+```
+
+---
+
+# Application and goodness of fit (`data_estimation.R`)
+
+Fit on the three real waves, information criteria, Kolmogorov--Smirnov (parametric
+bootstrap) and Anderson--Darling calibration, diagnostic PP/QQ-plots, and bootstrap
+standard errors of the estimates.
+
+```{r app-data}
+library(tidyverse); library(survival); library(goftest)
+
+listing_data <- read_csv("TPLTLEx all codes/dataset/listing_data_tidy.csv")
+midline_data <- read_csv("TPLTLEx all codes/dataset/midline_data_tidy.csv")
+endline_data <- read_csv("TPLTLEx all codes/dataset/endline_data_tidy.csv")
+
+listing_income <- listing_data$lis_e34
+mid_inc <- midline_data$mid_g17; mid_inc <- mid_inc[mid_inc > 0]
+end_inc <- endline_data$end_G17; end_inc <- end_inc[end_inc > 0]
+
+list_estim <- EmAlgo_global(listing_income, mc.cores = 1)
+mid_estim  <- EmAlgo_global(mid_inc,        mc.cores = 1)
+end_estim  <- EmAlgo_global(end_inc,        mc.cores = 1)
+
+make_theta_hat <- function(fit) {
+  e <- fit$estimates
+  c(ustar=unname(e["ustar"]), p=unname(fit$p_prof), m=unname(e["m"]), theta=unname(e["theta"]),
+    alpha=unname(e["alpha"]), gamma=unname(e["gamma"]), zeta=unname(e["zeta"]))
+}
+list_pars <- make_theta_hat(list_estim)
+mid_pars  <- make_theta_hat(mid_estim)
+end_pars  <- make_theta_hat(end_estim)
+```
+
+```{r app-criteria}
+compute_criteria <- function(logLik, b, n) {
+  AIC  <- -2 * logLik + 2 * b
+  BIC  <- -2 * logLik + log(n) * b
+  AICc <- AIC + (2*b*(b+1))/(n-b-1)
+  HQIC <- -2 * logLik + 2 * log(log(n)) * b
+  c(AIC=AIC, BIC=BIC, AICc=AICc, HQIC=HQIC)
+}
+ks_stat <- function(x, pars) {
+  suppressWarnings(
+    ks.test(x, "ptlestable",
+            ustar=pars["ustar"], p=pars["p"], m=pars["m"], theta=pars["theta"],
+            alpha=pars["alpha"], gamma=pars["gamma"], zeta=pars["zeta"])$statistic)
+}
+
+## Parametric bootstrap p-value for KS (warm-started at theta_hat)
+boot_ks_pvalue <- function(x, theta_hat, B = 1000, seed = 2026, mc.cores = 1) {
+  x <- x[is.finite(x) & x > 0]; n <- length(x)
+  D_obs <- ks_stat(x, theta_hat)
+  eta0 <- c(theta_hat["ustar"], theta_hat["m"], theta_hat["theta"],
+            theta_hat["alpha"], theta_hat["gamma"], theta_hat["zeta"])
+  set.seed(unname(seed)); seeds <- sample.int(1e6, B)
+  one_rep <- function(b) {
+    set.seed(seeds[b])
+    tryCatch({
+      xb  <- rtlestable(n, theta_hat)
+      fit <- EmAlgo(xb, eta0 = eta0, verbose = FALSE)          # warm start
+      e   <- fit$estimates
+      pb  <- c(ustar=unname(e["ustar"]), p=unname(fit$p), m=unname(e["m"]),
+               theta=unname(e["theta"]), alpha=unname(e["alpha"]),
+               gamma=unname(e["gamma"]), zeta=unname(e["zeta"]))
+      ks_stat(xb, pb)
+    }, error = function(err) NA_real_)
+  }
+  use_par <- mc.cores > 1 && .Platform$OS.type != "windows"
+  D_b <- if (use_par) unlist(mclapply(seq_len(B), one_rep, mc.cores = mc.cores))
+         else         sapply(seq_len(B), one_rep)
+  ok <- is.finite(D_b)
+  list(D_obs=unname(D_obs), p_value=mean(D_b[ok] >= D_obs),
+       n_exceed=sum(D_b[ok] >= D_obs), B_ok=sum(ok), n_fail=sum(!ok),
+       D_b=D_b, seed=unname(seed))
+}
+```
+
+```{r app-gof}
+size_list <- length(listing_income); size_mid <- length(mid_inc); size_end <- length(end_inc)
+list_perf <- compute_criteria(list_estim$CL_final, 6, size_list)
+mid_perf  <- compute_criteria(mid_estim$CL_final,  6, size_mid)
+end_perf  <- compute_criteria(end_estim$CL_final,  6, size_end)
+
+## KS (bootstrap) + AD (goftest, estimated=TRUE). Explicit integer seeds per wave
+## (ad.test uses Braun randomization, so set.seed before it as well).
+run_gof <- function(x, pars, seed) {
+  boot <- boot_ks_pvalue(x, pars, B = 1000, seed = seed, mc.cores = 1)
+  set.seed(seed)
+  ad <- goftest::ad.test(x, "ptlestable",
+                         ustar=pars["ustar"], p=pars["p"], m=pars["m"], theta=pars["theta"],
+                         alpha=pars["alpha"], gamma=pars["gamma"], zeta=pars["zeta"],
+                         estimated = TRUE)
+  cat(sprintf("KS : D_obs=%.5f  p=%.4f  (%d/%d exceed, %d fail)\n",
+              boot$D_obs, boot$p_value, boot$n_exceed, boot$B_ok, boot$n_fail))
+  cat(sprintf("AD : A=%.5f  p=%.4f\n", ad$statistic, ad$p.value))
+  list(boot = boot, ad = ad)
+}
+gof_2014 <- run_gof(listing_income, list_pars, seed = 2014)
+gof_2015 <- run_gof(mid_inc,        mid_pars,  seed = 2015)
+gof_2016 <- run_gof(end_inc,        end_pars,  seed = 2016)
+```
+
+```{r app-diagnostic}
+qtlestable <- function(probs, ustar, p, m, theta, alpha, gamma, zeta) {
+  FB_u <- (1 - exp(-theta * ustar))^m
+  FT_u <- FMStable::pEstable(ustar, setParam(alpha=alpha, location=zeta, logscale=log(gamma), pm=0))
+  ST_u <- 1 - FT_u
+  sapply(probs, function(u) {
+    if (u <= 0) return(0); if (u >= 1) return(Inf)
+    if (u <= p) {
+      v <- u * FB_u / p; v <- pmin(pmax(v, 1e-15), 1 - 1e-15)
+      -(1/theta) * log(1 - v^(1/m))
+    } else {
+      v <- FT_u + (u - p) * ST_u / (1 - p); v <- pmin(pmax(v, 1e-15), 1 - 1e-15)
+      suppressWarnings(FMStable::qEstable(v, setParam(alpha=alpha, location=zeta, logscale=log(gamma), pm=0)))
+    }
+  })
+}
+
+diagnostic_plots <- function(x, pars, conf_level = 0.95) {
+  n <- length(x); xs <- sort(x)
+  p_emp  <- (seq_len(n) - 0.5) / n
+  p_theo <- ptlestable(xs, ustar=pars$ustar, p=pars$p, m=pars$m, theta=pars$theta,
+                       alpha=pars$alpha, gamma=pars$gamma, zeta=pars$zeta)
+  q_theo <- qtlestable(p_emp, ustar=pars$ustar, p=pars$p, m=pars$m, theta=pars$theta,
+                       alpha=pars$alpha, gamma=pars$gamma, zeta=pars$zeta)
+  epsilon <- sqrt(-log((1 - conf_level) / 2) / (2 * n))
+  p_lo <- pmax(p_emp - epsilon, 0); p_hi <- pmin(p_emp + epsilon, 1)
+  q_lo <- qtlestable(p_lo, ustar=pars$ustar, p=pars$p, m=pars$m, theta=pars$theta,
+                     alpha=pars$alpha, gamma=pars$gamma, zeta=pars$zeta)
+  q_hi <- qtlestable(p_hi, ustar=pars$ustar, p=pars$p, m=pars$m, theta=pars$theta,
+                     alpha=pars$alpha, gamma=pars$gamma, zeta=pars$zeta)
+  par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3.5, 1.5))
+  plot(p_emp, p_theo, xlab="Empirical probability", ylab="Theoretical probability",
+       pch=16, cex=0.5, col="steelblue", xlim=c(0,1), ylim=c(0,1), asp=1)
+  polygon(c(0,1,1,0), c(epsilon,1,1-epsilon,0), col=adjustcolor("gray70",alpha.f=0.25), border=NA)
+  abline(0, 1, col="red", lwd=1.5)
+  ok <- is.finite(q_theo) & is.finite(q_lo) & is.finite(q_hi)
+  plot(q_theo[ok], xs[ok], xlab="Theoretical quantiles", ylab="Empirical quantiles",
+       pch=16, cex=0.5, col="steelblue")
+  polygon(c(q_lo[ok], rev(q_hi[ok])), c(xs[ok], rev(xs[ok])),
+          col=adjustcolor("gray70",alpha.f=0.25), border=NA)
+  abline(0, 1, col="red", lwd=1.5); par(mfrow = c(1, 1))
+}
+
+mk_pars <- function(fit) {
+  e <- fit$estimates
+  list(ustar=unname(e["ustar"]), p=unname(fit$p_prof), m=unname(e["m"]), theta=unname(e["theta"]),
+       alpha=unname(e["alpha"]), gamma=unname(e["gamma"]), zeta=unname(e["zeta"]))
+}
+params   <- list(listing=mk_pars(list_estim), mid=mk_pars(mid_estim), end=mk_pars(end_estim))
+datasets <- list(listing=listing_income,       mid=mid_inc,           end=end_inc)
+for (nm in names(datasets)) {
+  png(paste0("diagnostic_", nm, ".png"), width=1800, height=900, res=300)
+  diagnostic_plots(x=datasets[[nm]], pars=params[[nm]])
+  dev.off()
+}
+```
+
+Bootstrap standard errors of the estimates (Section 5.2). This reads the fitted
+objects saved as `fitg_list2.rds`, `fitg_mid.rds`, `fitg_end2.rds`, each a list
+with `$fit` (an `EmAlgo` output) and `$x` (the data).
+
+```{r app-se}
+boot_se <- function(x, theta_hat, B = 500, seed = 2026, mc.cores = 1) {
+  x <- x[is.finite(x) & x > 0]; n <- length(x)
+  eta0 <- c(theta_hat["ustar"], theta_hat["m"], theta_hat["theta"],
+            theta_hat["alpha"], theta_hat["gamma"], theta_hat["zeta"])
+  set.seed(unname(seed)); seeds <- sample.int(1e6, B)
+  one <- function(b) {
+    set.seed(seeds[b])
+    tryCatch({
+      xb  <- rtlestable(n, theta_hat)
+      fit <- EmAlgo(xb, eta0 = eta0)
+      e   <- fit$estimates
+      ph  <- exp(log_profile_p(e["ustar"], e["m"], e["theta"],
+                               e["alpha"], e["gamma"], e["zeta"])["log_p"])
+      c(ustar=unname(e["ustar"]), m=unname(e["m"]), theta=unname(e["theta"]),
+        alpha=unname(e["alpha"]), gamma=unname(e["gamma"]), zeta=unname(e["zeta"]),
+        p_hat=unname(ph))
+    }, error = function(err) rep(NA_real_, 7))
+  }
+  use_par <- mc.cores > 1 && .Platform$OS.type != "windows"
+  M <- if (use_par) do.call(rbind, parallel::mclapply(seq_len(B), one, mc.cores = mc.cores))
+       else         t(vapply(seq_len(B), one, numeric(7)))
+  ok <- stats::complete.cases(M)
+  list(SE = apply(M[ok, , drop = FALSE], 2, sd), B = B, B_ok = sum(ok),
+       n_fail = sum(!ok), seed = unname(seed))
+}
+
+waves <- list("2014"="fitg_list2.rds", "2015"="fitg_mid.rds", "2016"="fitg_end2.rds")
+for (yr in names(waves)) {
+  o <- readRDS(waves[[yr]]); e <- o$fit$estimates
+  pb <- unname(exp(log_profile_p(e["ustar"], e["m"], e["theta"],
+                                 e["alpha"], e["gamma"], e["zeta"])["log_p"]))
+  theta_hat <- c(ustar=unname(e["ustar"]), p=pb, m=unname(e["m"]), theta=unname(e["theta"]),
+                 alpha=unname(e["alpha"]), gamma=unname(e["gamma"]), zeta=unname(e["zeta"]))
+  r <- boot_se(o$x, theta_hat, B = 500, seed = 2026, mc.cores = 1)
+  cat(sprintf("\n== %s ==  B=%d  B_ok=%d  n_fail=%d\n", yr, r$B, r$B_ok, r$n_fail))
+  cat(sprintf("   SE: u*=%.0f  m=%.3f  theta=%.2e  alpha=%.3f  gamma=%.0f  zeta=%.0f  p_hat=%.4f\n",
+              r$SE["ustar"], r$SE["m"], r$SE["theta"], r$SE["alpha"],
+              r$SE["gamma"], r$SE["zeta"], r$SE["p_hat"]))
+}
+```
+
+---
+
+# Comparison with a generalized Pareto tail (`stable_VS_GDP.R`)
+
+Section 5.3: the same spliced body with a generalized Pareto tail, fitted by the
+same alternating algorithm (each model selects its own threshold), and the implied
+upper quantiles/superquantiles.
+
+```{r gpd}
+## GPD tail: conditional log-density on (u, +Inf)
+log_g_gpd <- function(x, u, sigma, xi) {
+  y <- (x - u) / sigma
+  if (abs(xi) < 1e-8) return(-log(sigma) - y)                 # exponential limit
+  a <- 1 + xi * y
+  ifelse(a > 0, -log(sigma) - (1/xi + 1) * log(pmax(a, 1e-300)), -Inf)
+}
+## profiled p by continuity, with GPD hazard h_T(u) = 1/sigma
+log_profile_p_gpd <- function(u, m, theta, sigma, xi) {
+  loghB <- log(m) + log(theta) - theta * u - log1p(-exp(-theta * u))
+  d <- loghB + log(sigma)
+  if (!is.finite(d)) return(c(log_p = NA_real_, log_1mp = NA_real_))
+  c(log_p = log_sigmoid(-d), log_1mp = log_sigmoid(d))
+}
+## GPD MLE on exceedances (tail initialization)
+gpd_fit <- function(y) {
+  nll <- function(par) { xi <- par[1]; s <- exp(par[2]); z <- 1 + xi * y / s
+    if (any(z <= 0)) return(1e10)
+    if (abs(xi) < 1e-6) return(length(y) * par[2] + sum(y) / s)
+    length(y) * par[2] + (1/xi + 1) * sum(log(z)) }
+  o <- optim(c(0.3, log(mean(y))), nll, method="Nelder-Mead",
+             control=list(reltol=1e-10, maxit=5000))
+  c(sigma = exp(o$par[2]), xi = o$par[1])
+}
+
+EmAlgo_gpd <- function(x, eta0, max_iter = 150, tol = 1e-6, verbose = FALSE) {
+  n <- length(x)
+  CL_at <- function(eta) {
+    u_<-eta[1]; m_<-eta[2]; th_<-eta[3]; s_<-eta[4]; xi_<-eta[5]
+    if (u_<=0 || m_<=0 || th_<=0 || s_<=0) return(-Inf)
+    lp <- log_profile_p_gpd(u_, m_, th_, s_, xi_); if (any(!is.finite(lp))) return(-Inf)
+    idxB <- x < u_; nB <- sum(idxB); nT <- n - nB; if (nB < 5 || nT < 5) return(-Inf)
+    FB_u <- max(FB(u_, m_, th_), 1e-300)
+    as.numeric(nB*lp["log_p"] + sum(log(pmax(fB(x[idxB], m_, th_), 1e-300))) - nB*log(FB_u) +
+                 nT*lp["log_1mp"] + sum(log_g_gpd(x[!idxB], u_, s_, xi_)))
+  }
+  negQ_join1 <- function(pars, x_body, x_tail) {
+    u_<-pars[1]; m_<-pars[2]; th_<-pars[3]; s_<-pars[4]; xi_<-pars[5]
+    if (u_<=0 || m_<=0 || th_<=0 || s_<=0) return(1e10)
+    lp <- log_profile_p_gpd(u_, m_, th_, s_, xi_); if (any(!is.finite(lp))) return(1e10)
+    n1 <- length(x_body); n2 <- length(x_tail); FB_u <- max(FB(u_, m_, th_), 1e-300)
+    Q1 <- n1*lp["log_p"] + sum(log(pmax(fB(x_body, m_, th_), 1e-300))) - n1*log(FB_u)
+    Q2 <- n2*lp["log_1mp"] + sum(log_g_gpd(x_tail, u_, s_, xi_))
+    val <- as.numeric(Q1 + Q2); if (!is.finite(val)) 1e10 else -val
+  }
+  CM_step2 <- function(m_, th_, s_, xi_, u_lo, u_hi) {
+    obj <- function(u) -CL_at(c(u, m_, th_, s_, xi_))
+    r <- tryCatch(optimize(obj, c(u_lo, u_hi), tol = 1e-10), error = function(e) NULL)
+    if (is.null(r)) NULL else list(u = r$minimum, CL = -r$objective)
+  }
+  eta <- as.numeric(eta0)
+  u_lo <- as.numeric(quantile(x, 0.05)); u_hi <- as.numeric(quantile(x, 0.95))
+  lower_b <- c(u_lo, 1e-4, 1e-8, 1e-3, -0.4); upper_b <- c(u_hi, 50, 50, 1e9, 0.95)
+  eta <- pmin(pmax(eta, lower_b), upper_b); CL_prev <- CL_at(eta); converged <- FALSE
+  for (iter in 1:max_iter) {
+    u_cur <- eta[1]; x_body <- x[x < u_cur]; x_tail <- x[x >= u_cur]
+    if (length(x_body) < 5 || length(x_tail) < 5) break
+    I_lo <- max(u_lo, max(x_body)); I_hi <- min(u_hi, min(x_tail))
+    lower1 <- c(I_lo, lower_b[2:5]); upper1 <- c(I_hi, upper_b[2:5])
+    eta_start <- pmin(pmax(eta, lower1), upper1)
+    o1 <- tryCatch(nlminb(eta_start, negQ_join1, x_body=x_body, x_tail=x_tail,
+                          lower=lower1, upper=upper1, control=list(iter.max=1000, rel.tol=1e-10)),
+                   error = function(e) list(par = eta_start))
+    e1 <- o1$par
+    s2 <- CM_step2(e1[2], e1[3], e1[4], e1[5], u_lo, u_hi); if (is.null(s2)) break
+    eta_new <- c(s2$u, e1[2:5]); CL_new <- s2$CL
+    if (CL_new < CL_prev - 1e-8) { converged <- TRUE; break }
+    if (abs(CL_new - CL_prev) < tol) { converged <- TRUE; eta <- eta_new; CL_prev <- CL_new; break }
+    eta <- eta_new; CL_prev <- CL_new
+  }
+  names(eta) <- c("ustar","m","theta","sigma","xi")
+  p_hat <- exp(log_profile_p_gpd(eta["ustar"], eta["m"], eta["theta"], eta["sigma"], eta["xi"])["log_p"])
+  list(estimates=eta, p=mean(x < eta["ustar"]), p_hat=unname(p_hat),
+       CL_final=CL_prev, n_iter=iter, converged=converged)
+}
+
+EmAlgo_gpd_global <- function(x, p_grid = seq(0.1, 0.9, 0.05), mc.cores = 1) {
+  one <- function(pin) {
+    q0  <- as.numeric(quantile(x, pin))
+    thB <- tryCatch(init_body(x, pin), error = function(e) NULL); if (is.null(thB)) return(NULL)
+    y <- x[x > q0] - q0; if (length(y) < 5) return(NULL)
+    thT <- tryCatch(gpd_fit(y), error = function(e) NULL); if (is.null(thT)) return(NULL)
+    eta0 <- c(q0, as.numeric(thB["m"]), as.numeric(thB["theta"]), unname(thT["sigma"]), unname(thT["xi"]))
+    tryCatch(EmAlgo_gpd(x, eta0 = eta0), error = function(e) NULL)
+  }
+  fits <- if (mc.cores > 1) parallel::mclapply(p_grid, one, mc.cores = mc.cores) else lapply(p_grid, one)
+  cl <- sapply(fits, function(f) if (is.null(f)) -Inf else f$CL_final)
+  best <- fits[[which.max(cl)]]
+  best$multistart_diag <- cbind(p_init = p_grid, CL_final = cl,
+                                ustar = sapply(fits, function(f) if (is.null(f)) NA else unname(f$estimates["ustar"])))
+  best
+}
+
+## Upper quantiles / superquantiles: empirical vs stable vs GPD
+gpd_q <- function(pt, xi, s) if (abs(xi) < 1e-6) -s * log(1 - pt) else (s / xi) * ((1 - pt)^(-xi) - 1)
+stab_q <- function(pt, u, al, ga, ze) {
+  FTu <- FT(u, al, ga, ze); qEstable(FTu + pt * (1 - FTu), setParam(al, location=ze, logscale=log(ga), pm=0))
+}
+SQ_stab <- function(q, al, ga, ze) {
+  S <- function(x) 1 - FT(x, al, ga, ze)
+  I <- tryCatch(integrate(S, q, Inf, rel.tol = 1e-6)$value,
+                error = function(e) integrate(S, q, q + 200 * ga, rel.tol = 1e-6, subdivisions = 600)$value)
+  q + I / max(S(q), 1e-300)
+}
+qsq_wave <- function(x, es, eg, levels = c(0.95, 0.99)) {
+  us <- unname(es["ustar"]); pts <- mean(x < us)
+  ug <- unname(eg["ustar"]); ptg <- mean(x < ug)
+  for (p in levels) {
+    qe  <- as.numeric(quantile(x, p, type = 1)); SQe <- mean(x[x > qe])
+    pt_s <- (p - pts) / (1 - pts)
+    qs  <- stab_q(pt_s, us, es["alpha"], es["gamma"], es["zeta"]); SQs <- SQ_stab(qs, es["alpha"], es["gamma"], es["zeta"])
+    pt_g <- (p - ptg) / (1 - ptg)
+    qg  <- ug + gpd_q(pt_g, eg["xi"], eg["sigma"]); SQg <- qg + (eg["sigma"] + eg["xi"] * (qg - ug)) / (1 - eg["xi"])
+    cat(sprintf("  Q_%.2f : emp=%.0f stab=%.0f GPD=%.0f | SQ_%.2f : emp=%.0f stab=%.0f GPD=%.0f\n",
+                p, qe, unname(qs), unname(qg), p, SQe, unname(SQs), unname(SQg)))
+  }
+}
+```
+
+Running the comparison on the three waves. `fitg_*.rds` hold the stable fits (list
+with `$fit$estimates`); the GPD fit is recomputed here.
+
+```{r gpd-run}
+es_2014 <- readRDS("fitg_list2.rds")$fit$estimates   # stable estimates (ustar,m,theta,alpha,gamma,zeta)
+es_2015 <- readRDS("fitg_mid.rds")$fit$estimates
+es_2016 <- readRDS("fitg_end.rds")$fit$estimates
+
+eg_2014 <- EmAlgo_gpd_global(listing_income, p_grid = seq(0.1, 0.9, 0.05))$estimates
+eg_2015 <- EmAlgo_gpd_global(mid_inc,        p_grid = seq(0.1, 0.9, 0.05))$estimates
+eg_2016 <- EmAlgo_gpd_global(end_inc,        p_grid = seq(0.1, 0.9, 0.05))$estimates
+
+cat("2014:\n"); qsq_wave(listing_income, es_2014, eg_2014)
+cat("2015:\n"); qsq_wave(mid_inc,        es_2015, eg_2015)
+cat("2016:\n"); qsq_wave(end_inc,        es_2016, eg_2016)
+```
+
+---
+
+# Session information
+
+```{r session, eval=TRUE}
+sessionInfo()
+```
