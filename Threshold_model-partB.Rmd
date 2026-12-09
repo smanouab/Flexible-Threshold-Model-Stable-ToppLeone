@@ -1,6 +1,6 @@
 ---
 title: "Threshold_model"
-author: "Martin-Junior ADECHI"
+author: "Solym Manou-Abi, Nicodème Atchadé, Martin-Junior ADECHI, Mar-Hubert Depret"
 date: "2026-04-05"
 output: html_document
 ---
